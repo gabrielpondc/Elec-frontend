@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="X-UA-Compatible" content="IE=edge" />
+    <title>本地官方充值页</title>
+    <script>
+      var coverSupport =
+        'CSS' in window &&
+        typeof CSS.supports === 'function' &&
+        (CSS.supports('top: env(a)') || CSS.supports('top: constant(a)'))
+      document.write(
+        '<meta name="viewport" content="width=device-width, user-scalable=no, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0' +
+          (coverSupport ? ', viewport-fit=cover' : '') +
+          '" />',
+      )
+    </script>
+    <script>
+      ;(() => {
+        const sessionKey = 'blt-electricity-session'
+        const apiOrigin = 'https://v5api.bltyun.com'
+        const basePath = getAppBasePath('official-payment.html')
+        let wechatPayBusy = false
+
+        function getAppBasePath(filename) {
+          const marker = `/${filename}`
+          const index = window.location.pathname.indexOf(marker)
+          return index > 0 ? window.location.pathname.slice(0, index) : ''
+        }
+
+        function appPath(path) {
+          return `${basePath}${String(path || '').startsWith('/') ? path : `/${path}`}`
+        }
+
+        function normalizeToken(token) {
+          if (!token) return ''
+          const value = String(token).trim()
+          return /^Bearer\s+/i.test(value) ? value : `Bearer ${value}`
+        }
+
+        function safeJson(value, fallback) {
+          try {
+            return JSON.parse(value)
+          } catch {
+            return fallback
+          }
+        }
+
+        async function api(path, options = {}) {
+          const { method = 'GET', body, auth = true } = options
+          const headers = { accept: '*/*' }
+          if (body) headers['content-type'] = 'application/json'
+          if (auth) {
+            const token = normalizeToken(localStorage.getItem('token') || safeJson(localStorage.getItem(sessionKey), {})?.token || '')
+            if (token) headers.authorization = token
+          }
+
+          const response = await fetch(appPath(path), {
+            method,
+            headers,
+            body: body ? JSON.stringify(body) : undefined,
+          })
+          const text = await response.text()
+          const payload = safeJson(text, null)
+          if (!response.ok || payload?.success === false) {
+            throw new Error(payload?.msg || payload?.error || `请求失败：${response.status}`)
+          }
+          return payload?.data ?? payload
+        }
+
+        function normalizePaymentUrl(payload) {
+          if (typeof payload === 'string') {
+            const value = payload.trim()
+            if (/^https?:\/\//.test(value)) return value
+            return normalizePaymentUrl(safeJson(value, null))
+          }
+
+          if (payload?.data) return normalizePaymentUrl(payload.data)
+          return payload?.payUrl || payload?.payUrlH5 || payload?.mwebUrl || payload?.mweb_url || payload?.url || payload?.redirectUrl || ''
+        }
+
+        function notifyParent(message) {
+          if (window.parent === window) return
+          window.parent.postMessage(message, window.location.origin)
+        }
+
+        function syncPaymentStorage() {
+          const session = safeJson(localStorage.getItem(sessionKey), {})
+          const user = session?.user || {}
+          const loginData = session?.token ? null : loginWithCachedCredentials()
+          const token = normalizeToken(session?.token || localStorage.getItem('token') || loginData?.token || '')
+          const loginUser = loginData?.user || user
+
+          if (token) localStorage.setItem('token', token)
+          localStorage.setItem('HBusername', localStorage.getItem('HBusername') || '')
+          localStorage.setItem('HBpassword', localStorage.getItem('HBpassword') || '')
+          localStorage.setItem('permissions', JSON.stringify(loginUser.permissions || safeJson(localStorage.getItem('permissions'), [])))
+          localStorage.setItem('roles', JSON.stringify(loginUser.roles || safeJson(localStorage.getItem('roles'), [])))
+          localStorage.setItem('userInfo', JSON.stringify(loginUser || safeJson(localStorage.getItem('userInfo'), {})))
+          localStorage.setItem(
+            '__DC_STAT_UUID',
+            localStorage.getItem('__DC_STAT_UUID') || `${Date.now()}${Math.floor(Math.random() * 100000)}`,
+          )
+        }
+
+        function loginWithCachedCredentials() {
+          const username = localStorage.getItem('HBusername') || ''
+          const password = localStorage.getItem('HBpassword') || ''
+          if (!username || !password) return null
+
+          try {
+            const xhr = new XMLHttpRequest()
+            xhr.open('POST', appPath('/api/auth/login'), false)
+            xhr.setRequestHeader('accept', '*/*')
+            xhr.setRequestHeader('content-type', 'application/json')
+            xhr.send(JSON.stringify({ identity: 1, username, password }))
+
+            if (xhr.status < 200 || xhr.status >= 300) return null
+            const payload = JSON.parse(xhr.responseText || '{}')
+            if (payload?.success === false || !payload?.data?.token) return null
+
+            const nextSession = {
+              token: payload.data.token,
+              user: payload.data.user || {},
+              loginTime: new Date().toISOString(),
+            }
+            localStorage.setItem(sessionKey, JSON.stringify(nextSession))
+            return nextSession
+          } catch {
+            return null
+          }
+        }
+
+        function rewriteUrl(url) {
+          if (typeof url === 'string' && url.startsWith(apiOrigin)) {
+            return appPath(url.slice(apiOrigin.length) || '/')
+          }
+          return url
+        }
+
+        function patchRequests() {
+          const originalFetch = window.fetch
+          if (originalFetch) {
+            window.fetch = (input, init) => {
+              let nextInput = input
+              if (typeof input === 'string') {
+                nextInput = rewriteUrl(input)
+              } else if (input instanceof Request && input.url.startsWith(apiOrigin)) {
+                nextInput = new Request(rewriteUrl(input.url), input)
+              }
+
+              return originalFetch(nextInput, init).then((response) => {
+                inspectWechatAuthResponse(typeof nextInput === 'string' ? nextInput : nextInput?.url, response.clone().text())
+                return response
+              })
+            }
+          }
+
+          const originalOpen = XMLHttpRequest.prototype.open
+          XMLHttpRequest.prototype.open = function open(method, url, ...rest) {
+            this.__bltRequestUrl = rewriteUrl(url)
+            return originalOpen.call(this, method, this.__bltRequestUrl, ...rest)
+          }
+
+          const originalSend = XMLHttpRequest.prototype.send
+          XMLHttpRequest.prototype.send = function send(...args) {
+            this.addEventListener('load', () => {
+              let responseText = ''
+              try {
+                responseText = this.responseText || ''
+              } catch {
+                responseText = typeof this.response === 'string' ? this.response : JSON.stringify(this.response || '')
+              }
+              inspectWechatAuthResponse(this.__bltRequestUrl, Promise.resolve(responseText))
+            })
+            return originalSend.apply(this, args)
+          }
+        }
+
+        function inspectWechatAuthResponse(url, textPromise) {
+          if (!url || !String(url).includes('/api/prepaid/account/wx/auth')) return
+          textPromise
+            .then((text) => {
+              const payload = safeJson(text, null)
+              const authUrl = payload?.data || payload?.url || ''
+              if (typeof authUrl === 'string' && authUrl.includes('open.weixin.qq.com')) {
+                notifyParent({ type: 'blt-wechat-auth-url', url: authUrl })
+              }
+            })
+            .catch(() => {})
+        }
+
+        function installWechatPayGuard() {
+          document.addEventListener(
+            'click',
+            (event) => {
+              const payButton = findPayButton(event.target)
+              if (!payButton || !isWechatSelected()) return
+
+              event.preventDefault()
+              event.stopPropagation()
+              event.stopImmediatePropagation()
+              const amount = readSelectedAmount()
+              if (window.parent !== window) {
+                notifyParent({
+                  type: 'blt-wechat-pay-request',
+                  amount,
+                })
+                showWechatNotice('正在交给本地桥接页唤起微信支付。')
+                return
+              }
+
+              startWechatPay(amount)
+            },
+            true,
+          )
+        }
+
+        async function startWechatPay(amount) {
+          if (wechatPayBusy) return
+          if (!amount) {
+            showWechatNotice('请选择充值金额。')
+            return
+          }
+
+          wechatPayBusy = true
+          showWechatNotice('正在创建微信支付订单。')
+
+          try {
+            const order = await api('/api/prepaid/recharge/create/order', {
+              method: 'POST',
+              body: { payWay: 7, amount },
+            })
+            const orderId = order?.orderId
+            if (!orderId) throw new Error('订单创建成功但没有返回 orderId')
+
+            showWechatNotice('正在获取微信授权地址。')
+            const authUrl = normalizePaymentUrl(await api(`/api/prepaid/account/wx/auth?orderId=${encodeURIComponent(orderId)}`))
+            if (!authUrl) throw new Error('未获取到微信授权地址')
+
+            window.location.href = keepV5CallbackWithLocalReturn(authUrl)
+          } catch (error) {
+            wechatPayBusy = false
+            showWechatNotice(error?.message || '微信支付唤起失败。')
+          }
+        }
+
+        function keepV5CallbackWithLocalReturn(value) {
+          try {
+            const url = new URL(value, window.location.href)
+            if (url.hostname !== 'open.weixin.qq.com') return value
+
+            const redirectValue = url.searchParams.get('redirect_uri')
+            if (!redirectValue) return value
+
+            const redirectUrl = new URL(redirectValue)
+            if (redirectUrl.hostname !== 'v5api.bltyun.com') return value
+
+            const localReturnUrl = new URL(appPath('/official-payment.html#/pages/order/confirm'), window.location.origin)
+            redirectUrl.searchParams.set('redirectUrl', localReturnUrl.toString())
+            url.searchParams.set('redirect_uri', redirectUrl.toString())
+            return url.toString()
+          } catch {
+            return value
+          }
+        }
+
+        function findPayButton(target) {
+          let element = target instanceof Element ? target : null
+          while (element && element !== document.body) {
+            if (/立即支付/.test(element.textContent || '') && /button|uni-button/i.test(`${element.tagName} ${element.className || ''}`)) {
+              return element
+            }
+            element = element.parentElement
+          }
+          return null
+        }
+
+        function getPaymentLabels() {
+          return Array.from(document.querySelectorAll('label, uni-label, .radio, [class*="radio"]')).filter((element) =>
+            /微信支付|支付宝支付/.test(element.textContent || ''),
+          )
+        }
+
+        function isWechatSelected() {
+          return getPaymentLabels().some((element) => {
+            if (!/微信支付/.test(element.textContent || '')) return false
+            return Boolean(element.querySelector('.uni-radio-input-checked, [checked], [aria-checked="true"], .u-radio__icon--checked'))
+          })
+        }
+
+        function readSelectedAmount() {
+          const input = document.querySelector('input[inputmode="decimal"], input[type="number"], input[type="text"]')
+          const inputValue = Number.parseFloat(input?.value || '')
+          if (inputValue > 0) return inputValue
+
+          const selected = Array.from(document.querySelectorAll('.select, .active, [class*="select"]')).find((element) =>
+            /^\s*\d+(\.\d+)?\s*$/.test(element.textContent || ''),
+          )
+          const selectedValue = Number.parseFloat(selected?.textContent || '')
+          return selectedValue > 0 ? selectedValue : ''
+        }
+
+        function showWechatNotice(message = '正在唤起微信支付。') {
+          let notice = document.querySelector('[data-blt-wechat-notice]')
+          if (!notice) {
+            notice = document.createElement('div')
+            notice.dataset.bltWechatNotice = 'true'
+            notice.style.cssText =
+              'position:fixed;left:16px;right:16px;bottom:16px;z-index:99999;padding:12px 14px;border-radius:6px;background:#111;color:#fff;font-size:14px;line-height:1.45;text-align:center;'
+            document.body.appendChild(notice)
+          }
+          notice.textContent = message
+          window.setTimeout(() => notice?.remove(), 2600)
+        }
+
+        syncPaymentStorage()
+        patchRequests()
+        installWechatPayGuard()
+      })()
+    </script>
+    <link rel="stylesheet" href="static/index.2da1efab.css" />
+  </head>
+  <body>
+    <noscript><strong>Please enable JavaScript to continue.</strong></noscript>
+    <div id="app"></div>
+    <script src="static/js/chunk-vendors.30f304d8.js"></script>
+    <script src="static/js/index.0beef23e.js"></script>
+  </body>
+</html>

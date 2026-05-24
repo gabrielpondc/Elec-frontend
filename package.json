@@ -1,0 +1,16 @@
+{
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "build:elec": "VITE_BASE_PATH=/elec/ vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.16.0",
+    "@vitejs/plugin-vue": "latest",
+    "echarts": "^6.1.0",
+    "three": "^0.184.0",
+    "vite": "latest",
+    "vue": "latest"
+  }
+}

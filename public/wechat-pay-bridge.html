@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>微信支付桥接</title>
+    <style>
+      :root {
+        color: #111;
+        background: #f6f7f9;
+        font-family:
+          Inter,
+          -apple-system,
+          BlinkMacSystemFont,
+          "PingFang SC",
+          "Microsoft YaHei",
+          sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        display: grid;
+        min-height: 100vh;
+        margin: 0;
+        place-items: center;
+        padding: 24px;
+      }
+
+      main {
+        width: min(420px, 100%);
+        padding: 28px;
+        border: 1px solid #e8e8e8;
+        border-radius: 8px;
+        background: #fff;
+      }
+
+      h1 {
+        margin: 0 0 12px;
+        font-size: 24px;
+        line-height: 1.25;
+      }
+
+      p {
+        margin: 0;
+        color: #666;
+        font-size: 15px;
+        line-height: 1.55;
+      }
+
+      button,
+      a {
+        display: flex;
+        width: 100%;
+        min-height: 48px;
+        align-items: center;
+        justify-content: center;
+        margin-top: 18px;
+        border: 0;
+        border-radius: 6px;
+        color: #fff;
+        background: #111;
+        font: inherit;
+        text-decoration: none;
+      }
+
+      .muted {
+        margin-top: 14px;
+        color: #999;
+        font-size: 13px;
+      }
+
+      .debug {
+        margin-top: 10px;
+        color: #aaa;
+        font-size: 12px;
+        word-break: break-all;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>正在唤起微信支付</h1>
+      <p id="status">正在准备订单，请稍候。</p>
+      <p id="debug" class="debug"></p>
+      <button id="retry" type="button" hidden>重新唤起</button>
+      <a id="manual" href="#" hidden>手动打开微信支付</a>
+      <p class="muted">如果页面停在这里，请点上面的按钮继续。</p>
+    </main>
+
+    <script>
+      ;(() => {
+        const sessionKey = 'blt-electricity-session'
+        const status = document.getElementById('status')
+        const debug = document.getElementById('debug')
+        const retry = document.getElementById('retry')
+        const manual = document.getElementById('manual')
+        const params = new URLSearchParams(window.location.search)
+        const amount = Number.parseFloat(params.get('amount') || '100') || 100
+        const existingAuthUrl = params.get('auth') || ''
+        const basePath = getAppBasePath('wechat-pay-bridge.html')
+        localStorage.removeItem('rewriteWxRedirect')
+        let lastPayUrl = ''
+        let currentStep = ''
+
+        function getAppBasePath(filename) {
+          const marker = `/${filename}`
+          const index = window.location.pathname.indexOf(marker)
+          return index > 0 ? window.location.pathname.slice(0, index) : ''
+        }
+
+        function appPath(path) {
+          return `${basePath}${String(path || '').startsWith('/') ? path : `/${path}`}`
+        }
+
+        function setStatus(message, step = '') {
+          currentStep = step || currentStep
+          status.textContent = message
+          debug.textContent = currentStep ? `当前步骤：${currentStep}` : ''
+        }
+
+        function normalizeToken(token) {
+          if (!token) return ''
+          const value = String(token).trim()
+          return /^Bearer\s+/i.test(value) ? value : `Bearer ${value}`
+        }
+
+        function safeJson(value, fallback = null) {
+          try {
+            return JSON.parse(value)
+          } catch {
+            return fallback
+          }
+        }
+
+        function readSession() {
+          return safeJson(localStorage.getItem(sessionKey), {}) || {}
+        }
+
+        function writeSession(nextSession) {
+          localStorage.setItem(sessionKey, JSON.stringify(nextSession))
+          localStorage.setItem('token', normalizeToken(nextSession.token || ''))
+          localStorage.setItem('permissions', JSON.stringify(nextSession.user?.permissions || []))
+          localStorage.setItem('roles', JSON.stringify(nextSession.user?.roles || []))
+          localStorage.setItem('userInfo', JSON.stringify(nextSession.user || {}))
+          localStorage.setItem('HBusername', localStorage.getItem('HBusername') || '')
+          localStorage.setItem('HBpassword', localStorage.getItem('HBpassword') || '')
+        }
+
+        async function ensureSession() {
+          const existing = readSession()
+          if (existing?.token) return existing
+
+          const username = localStorage.getItem('HBusername') || ''
+          const password = localStorage.getItem('HBpassword') || ''
+          const payload = await api('/api/auth/login', {
+            method: 'POST',
+            auth: false,
+            body: { identity: 1, username, password },
+          })
+
+          if (!payload?.token) throw new Error('登录失败，未返回 token')
+          const nextSession = {
+            token: payload.token,
+            user: payload.user || {},
+            loginTime: new Date().toISOString(),
+          }
+          writeSession(nextSession)
+          return nextSession
+        }
+
+        async function api(path, options = {}) {
+          const { method = 'GET', body, auth = true, responseType = 'json' } = options
+          const headers = { accept: '*/*' }
+          const controller = new AbortController()
+          const timeout = window.setTimeout(() => controller.abort(), 15000)
+          if (body) headers['content-type'] = 'application/json'
+          if (auth) {
+            const token = normalizeToken(readSession()?.token || localStorage.getItem('token') || '')
+            if (token) headers.authorization = token
+          }
+
+          let response
+          try {
+            response = await fetch(appPath(path), {
+              method,
+              headers,
+              signal: controller.signal,
+              body: body ? JSON.stringify(body) : undefined,
+            })
+          } catch (error) {
+            if (error?.name === 'AbortError') throw new Error(`${currentStep || '请求'}超时，请检查网络后重试`)
+            throw error
+          } finally {
+            window.clearTimeout(timeout)
+          }
+
+          const text = await response.text()
+          const payload = safeJson(text, null)
+          if (!response.ok || payload?.success === false) {
+            throw new Error(payload?.msg || payload?.error || `请求失败：${response.status}`)
+          }
+
+          if (responseType === 'text') return payload?.data ?? text
+          return payload?.data ?? payload
+        }
+
+        function normalizePaymentUrl(payload) {
+          if (typeof payload === 'string') {
+            const value = payload.trim()
+            if (/^https?:\/\//.test(value)) return value
+            return normalizePaymentUrl(safeJson(value, null))
+          }
+
+          if (payload?.data) return normalizePaymentUrl(payload.data)
+          return payload?.payUrl || payload?.payUrlH5 || payload?.mwebUrl || payload?.mweb_url || payload?.url || payload?.redirectUrl || ''
+        }
+
+        async function createWechatPayUrl() {
+          if (existingAuthUrl) return keepV5CallbackWithLocalReturn(existingAuthUrl)
+
+          setStatus('正在创建微信支付订单。', '创建订单')
+          const order = await api('/api/prepaid/recharge/create/order', {
+            method: 'POST',
+            body: { payWay: 7, amount },
+          })
+          const orderId = order?.orderId
+          if (!orderId) throw new Error('订单创建成功但没有返回 orderId')
+
+          setStatus('正在获取微信授权地址。', '获取微信授权')
+          return keepV5CallbackWithLocalReturn(
+            normalizePaymentUrl(await api(`/api/prepaid/account/wx/auth?orderId=${encodeURIComponent(orderId)}`)),
+          )
+        }
+
+        function keepV5CallbackWithLocalReturn(value) {
+          try {
+            const url = new URL(value, window.location.href)
+            if (url.hostname !== 'open.weixin.qq.com') return value
+
+            const redirectValue = url.searchParams.get('redirect_uri')
+            if (!redirectValue) return value
+
+            const redirectUrl = new URL(redirectValue)
+            if (redirectUrl.hostname !== 'v5api.bltyun.com') return value
+
+            const localReturnUrl = new URL(appPath('/official-payment.html#/pages/order/confirm'), window.location.origin)
+            redirectUrl.searchParams.set('redirectUrl', localReturnUrl.toString())
+            url.searchParams.set('redirect_uri', redirectUrl.toString())
+            return url.toString()
+          } catch {
+            return value
+          }
+        }
+
+        function openPayUrl(url) {
+          lastPayUrl = url
+          manual.href = url
+          manual.hidden = false
+          setStatus('正在跳转微信授权页。')
+          window.location.href = url
+        }
+
+        async function start() {
+          retry.hidden = true
+          manual.hidden = true
+
+          try {
+            setStatus('正在同步登录态。', '同步登录态')
+            await ensureSession()
+            const payUrl = await createWechatPayUrl()
+            if (!payUrl) throw new Error('未获取到微信支付地址')
+            openPayUrl(payUrl)
+          } catch (error) {
+            setStatus(error?.message || '微信支付唤起失败', currentStep || '唤起失败')
+            retry.hidden = false
+            if (lastPayUrl) {
+              manual.href = lastPayUrl
+              manual.hidden = false
+            }
+          }
+        }
+
+        retry.addEventListener('click', start)
+        start()
+      })()
+    </script>
+  </body>
+</html>
